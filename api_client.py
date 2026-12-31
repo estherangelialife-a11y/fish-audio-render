@@ -98,3 +98,118 @@ def _default_voice() -> str:
 
 def fetch_fish_voices() -> list[str]:
     """All Fish Audio voice names currently served by the observed /api/voices catalog."""
+    global _voices_cache
+    now = time.monotonic()
+    if _voices_cache and now - _voices_cache[0] < VOICES_CACHE_TTL:
+        return list(_voices_cache[1])
+
+    response = requests.get(f"{_base_url()}/api/voices", timeout=30)
+    response.raise_for_status()
+    entries = response.json().get("voices", [])
+    names = {
+        entry["name"]
+        for entry in entries
+        if isinstance(entry, dict)
+        and isinstance(entry.get("name"), str)
+        and len(entry["name"]) <= 120
+        and not any(token in entry["name"].lower() for token in ("{", "error", "401", "unauthorized"))
+        and (
+            entry.get("provider") == "fish_audio_raine"
+            or entry["name"].startswith("Fish Audio ")
+        )
+    }
+    names.add(DEFAULT_VOICE)
+    for extra in _env("FISH_AUDIO_EXTRA_VOICES").split(","):
+        if extra.strip():
+            names.add(extra.strip())
+
+    voices = sorted(names, key=str.lower)
+    _voices_cache = (now, voices)
+    return list(voices)
+
+
+def _proxy_request(text: str, timeout: float, voice: str) -> tuple[bytes, str]:
+    """Observed flow: single POST, audio bytes in the response body, no polling."""
+    base_url = _base_url()
+    api_key = _env("FISH_AUDIO_API_KEY")
+
+    headers: dict[str, str] = {
+        "Accept": "*/*",
+        "Content-Type": "application/json",
+        "Origin": base_url,
+        "Referer": f"{base_url}/",
+        "User-Agent": "fish-audio-backend/1.0",
+    }
+    if api_key:
+        # Captured admin/custom-voice header; optional for stock voices.
+        headers["x-fish-audio-key"] = api_key
+
+    payload: dict[str, Any] = {"voice": voice, "text": text, "chat": False}
+    response = requests.post(
+        f"{base_url}/api/synthesize",
+        json=payload,
+        headers=headers,
+        timeout=timeout,
+    )
+    if not response.ok:
+        raise RuntimeError(
+            f"WebsimTalk synthesis failed ({response.status_code}): {response.text[:400]}"
+        )
+    return response.content, response.headers.get("Content-Type", "")
+
+
+def _direct_request(text: str, api_key: str, reference_id: str, timeout: float) -> tuple[bytes, str]:
+    """Direct Fish Audio TTS when the caller supplies their own key and voice reference ID."""
+    model = _env("FISH_AUDIO_MODEL", default=DEFAULT_MODEL)
+    payload: dict[str, Any] = {
+        "text": text,
+        "reference_id": reference_id,
+        "format": "mp3",
+        "latency": _env("FISH_AUDIO_LATENCY", default="normal"),
+    }
+    if model:
+        payload["model"] = model
+
+    response = requests.post(
+        DIRECT_TTS_URL,
+        json=payload,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "audio/mpeg",
+        },
+        timeout=timeout,
+    )
+    if not response.ok:
+        raise RuntimeError(
+            f"Fish Audio TTS failed ({response.status_code}): {response.text[:400]}"
+        )
+    return response.content, response.headers.get("Content-Type", "")
+
+
+def generate_fish_audio(text: str, voice: str | None = None) -> str:
+    """Synthesize Fish Audio speech for text, save MP3 to a temp path, return that path."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("text must be a non-empty string")
+
+    selected_voice = (voice or "").strip() if isinstance(voice, str) else _default_voice()
+    if not selected_voice or len(selected_voice) > 120:
+        raise ValueError("voice must be 1-120 characters")
+
+    timeout = float(_env("FISH_AUDIO_TIMEOUT", default="120"))
+    api_key = _env("FISH_AUDIO_API_KEY")
+    reference_id = _env("FISH_AUDIO_REFERENCE_ID")
+
+    if api_key and reference_id:
+        content, content_type = _direct_request(text, api_key, reference_id, timeout)
+    else:
+        content, content_type = _proxy_request(text, timeout, selected_voice)
+
+    mp3_bytes = _ensure_mp3(content, content_type)
+    if not mp3_bytes:
+        raise RuntimeError("Synthesis returned empty audio")
+
+    output_path = _new_mp3_path()
+    with open(output_path, "wb") as handle:
+        handle.write(mp3_bytes)
+    return output_path
